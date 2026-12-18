@@ -52,7 +52,7 @@ libc = "0.2"
 # tests run headless.
 [dependencies.smithay]
 git = "https://github.com/Smithay/smithay.git"
-rev = "18f064c34da9d5d4aa32f0ba44408e5934f2475c"
+rev = "c132890145517efe8a114767357afa392b7862dc"
 default-features = false
 features = ["backend_vulkan", "backend_drm", "backend_gbm"]
 
