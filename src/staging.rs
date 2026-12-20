@@ -13,6 +13,55 @@ use ash::vk;
 
 use crate::Device;
 
+/// Owns a staging buffer's Vulkan resources until construction completes.
+struct BufferGuard<'a> {
+    device: &'a Device,
+    buffer: vk::Buffer,
+    memory: Option<vk::DeviceMemory>,
+    mapped: Option<*mut u8>,
+}
+
+impl<'a> BufferGuard<'a> {
+    fn new(device: &'a Device, buffer: vk::Buffer) -> Self {
+        Self {
+            device,
+            buffer,
+            memory: None,
+            mapped: None,
+        }
+    }
+
+    fn into_parts(mut self) -> (vk::Buffer, vk::DeviceMemory, *mut u8) {
+        let memory = self
+            .memory
+            .expect("memory is set before ownership transfer");
+        let mapped = self
+            .mapped
+            .expect("mapping is set before ownership transfer");
+        let buffer = std::mem::replace(&mut self.buffer, vk::Buffer::null());
+        self.memory = None;
+        self.mapped = None;
+        (buffer, memory, mapped)
+    }
+}
+
+impl Drop for BufferGuard<'_> {
+    fn drop(&mut self) {
+        let handle = self.device.handle();
+        unsafe {
+            if let (Some(memory), Some(_)) = (self.memory, self.mapped) {
+                handle.unmap_memory(memory);
+            }
+            if self.buffer != vk::Buffer::null() {
+                handle.destroy_buffer(self.buffer, None);
+            }
+            if let Some(memory) = self.memory {
+                handle.free_memory(memory, None);
+            }
+        }
+    }
+}
+
 /// A host-visible, host-coherent buffer used as a copy source.
 ///
 /// Coherent rather than manually flushed: the writes here are one memcpy
@@ -50,49 +99,33 @@ impl Staging {
             .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         let buffer = unsafe { handle.create_buffer(&info, None) }.context("vkCreateBuffer")?;
+        let mut pending = BufferGuard::new(device, buffer);
 
-        let result = (|| -> Result<(vk::DeviceMemory, *mut u8)> {
-            let requirements = unsafe { handle.get_buffer_memory_requirements(buffer) };
-            let memory_type = device
-                .memory_type_with(requirements.memory_type_bits, |flags| {
-                    flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
-                        && flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT)
-                })
-                .ok_or_else(|| anyhow!("no host-visible coherent memory type"))?;
+        let requirements = unsafe { handle.get_buffer_memory_requirements(pending.buffer) };
+        let memory_type = device
+            .memory_type_with(requirements.memory_type_bits, |flags| {
+                flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+                    && flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT)
+            })
+            .ok_or_else(|| anyhow!("no host-visible coherent memory type"))?;
 
-            let allocate = vk::MemoryAllocateInfo::default()
-                .allocation_size(requirements.size)
-                .memory_type_index(memory_type);
-            let memory =
-                unsafe { handle.allocate_memory(&allocate, None) }.context("vkAllocateMemory")?;
+        let allocate = vk::MemoryAllocateInfo::default()
+            .allocation_size(requirements.size)
+            .memory_type_index(memory_type);
+        let memory =
+            unsafe { handle.allocate_memory(&allocate, None) }.context("vkAllocateMemory")?;
+        pending.memory = Some(memory);
 
-            if let Err(e) = unsafe { handle.bind_buffer_memory(buffer, memory, 0) } {
-                unsafe { handle.free_memory(memory, None) };
-                return Err(anyhow::Error::from(e).context("vkBindBufferMemory"));
-            }
+        unsafe { handle.bind_buffer_memory(pending.buffer, memory, 0) }
+            .context("vkBindBufferMemory")?;
 
-            // Mapped once and left mapped. Repeatedly mapping and unmapping a
-            // buffer that is written every frame is pure overhead.
-            let mapped = match unsafe {
-                handle.map_memory(memory, 0, requirements.size, vk::MemoryMapFlags::empty())
-            } {
-                Ok(ptr) => ptr as *mut u8,
-                Err(e) => {
-                    unsafe { handle.free_memory(memory, None) };
-                    return Err(anyhow::Error::from(e).context("vkMapMemory"));
-                }
-            };
-
-            Ok((memory, mapped))
-        })();
-
-        let (memory, mapped) = match result {
-            Ok(pair) => pair,
-            Err(e) => {
-                unsafe { handle.destroy_buffer(buffer, None) };
-                return Err(e);
-            }
-        };
+        // Mapped once and left mapped. Repeatedly mapping and unmapping a
+        // buffer that is written every frame is pure overhead.
+        let mapped =
+            unsafe { handle.map_memory(memory, 0, requirements.size, vk::MemoryMapFlags::empty()) }
+                .context("vkMapMemory")? as *mut u8;
+        pending.mapped = Some(mapped);
+        let (buffer, memory, mapped) = pending.into_parts();
 
         Ok(Self {
             device: device.clone(),
