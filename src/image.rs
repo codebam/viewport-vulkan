@@ -52,6 +52,68 @@ impl Purpose {
     }
 }
 
+/// Owns an image and its resources until construction transfers them to their
+/// long-lived owner. Null handles represent ownership already transferred.
+pub(crate) struct ImageGuard<'a> {
+    device: &'a Device,
+    image: vk::Image,
+    memory: Vec<vk::DeviceMemory>,
+    view: vk::ImageView,
+}
+
+impl<'a> ImageGuard<'a> {
+    pub(crate) fn new(device: &'a Device, image: vk::Image) -> Self {
+        Self {
+            device,
+            image,
+            memory: Vec::new(),
+            view: vk::ImageView::null(),
+        }
+    }
+
+    pub(crate) fn image(&self) -> vk::Image {
+        self.image
+    }
+
+    pub(crate) fn reserve_memory(&mut self, capacity: usize) {
+        self.memory.reserve_exact(capacity);
+    }
+
+    pub(crate) fn add_memory(&mut self, memory: vk::DeviceMemory) {
+        self.memory.push(memory);
+    }
+
+    pub(crate) fn set_view(&mut self, view: vk::ImageView) {
+        self.view = view;
+    }
+
+    pub(crate) fn into_parts(mut self) -> (vk::Image, Vec<vk::DeviceMemory>, vk::ImageView) {
+        let image = std::mem::replace(&mut self.image, vk::Image::null());
+        let memory = std::mem::take(&mut self.memory);
+        let view = std::mem::replace(&mut self.view, vk::ImageView::null());
+        (image, memory, view)
+    }
+}
+
+impl Drop for ImageGuard<'_> {
+    fn drop(&mut self) {
+        let handle = self.device.handle();
+        unsafe {
+            // Construction has not exposed these handles to a command buffer,
+            // so unlike Image::drop there is no submission to wait for here.
+            if self.view != vk::ImageView::null() {
+                handle.destroy_image_view(self.view, None);
+            }
+            if self.image != vk::Image::null() {
+                handle.destroy_image(self.image, None);
+            }
+            for memory in &self.memory {
+                handle.free_memory(*memory, None);
+            }
+        }
+    }
+}
+
 /// A Vulkan image backed by an imported DMA-BUF.
 pub struct Image {
     device: Device,
@@ -265,77 +327,57 @@ impl Image {
 
         let handle = device.handle();
         let image = unsafe { handle.create_image(&create_info, None) }.context("vkCreateImage")?;
+        let mut pending = ImageGuard::new(device, image);
+        pending.reserve_memory(if disjoint { allocations.len() } else { 1 });
 
         // The conversion has to exist before the view, which names it, and it
         // is the same object the pipeline's immutable sampler will name.
         let ycbcr = if yuv {
-            match ycbcr_key(device, fourcc, vk_format, height, support, representation) {
-                Ok(key) => Some(key),
-                Err(e) => {
-                    unsafe { handle.destroy_image(image, None) };
-                    return Err(e);
-                }
-            }
+            Some(ycbcr_key(
+                device,
+                fourcc,
+                vk_format,
+                height,
+                support,
+                representation,
+            )?)
         } else {
             None
         };
 
-        // From here on every early return has to clean up what came before it.
-        let result = (|| -> Result<(Vec<vk::DeviceMemory>, vk::ImageView)> {
-            let memory = if disjoint {
-                bind_disjoint(device, image, buffer, &allocations)?
-            } else {
-                vec![bind_whole(device, image, buffer)?]
-            };
+        if disjoint {
+            bind_disjoint(&mut pending, buffer, &allocations)?;
+        } else {
+            bind_whole(&mut pending, buffer)?;
+        }
 
-            let mut conversion_info = ycbcr
-                .map(|key| device.ycbcr_conversion(key))
-                .transpose()
-                .inspect_err(|_| {
-                    for memory in &memory {
-                        unsafe { handle.free_memory(*memory, None) };
-                    }
-                })?
-                .map(|conversion| vk::SamplerYcbcrConversionInfo::default().conversion(conversion));
+        let mut conversion_info = ycbcr
+            .map(|key| device.ycbcr_conversion(key))
+            .transpose()?
+            .map(|conversion| vk::SamplerYcbcrConversionInfo::default().conversion(conversion));
 
-            let mut view_info = vk::ImageViewCreateInfo::default()
-                .image(image)
-                .view_type(vk::ImageViewType::TYPE_2D)
-                .format(vk_format)
-                .subresource_range(vk::ImageSubresourceRange {
-                    // COLOR, not the per-plane aspects: the view is of the
-                    // whole image, and the conversion is what turns the planes
-                    // underneath it into one sample.
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    base_mip_level: 0,
-                    level_count: 1,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                });
-            if let Some(info) = conversion_info.as_mut() {
-                view_info = view_info.push_next(info);
-            }
+        let mut view_info = vk::ImageViewCreateInfo::default()
+            .image(pending.image())
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(vk_format)
+            .subresource_range(vk::ImageSubresourceRange {
+                // COLOR, not the per-plane aspects: the view is of the
+                // whole image, and the conversion is what turns the planes
+                // underneath it into one sample.
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+        if let Some(info) = conversion_info.as_mut() {
+            view_info = view_info.push_next(info);
+        }
 
-            let view = match unsafe { handle.create_image_view(&view_info, None) } {
-                Ok(view) => view,
-                Err(e) => {
-                    for memory in &memory {
-                        unsafe { handle.free_memory(*memory, None) };
-                    }
-                    return Err(anyhow::Error::from(e).context("vkCreateImageView"));
-                }
-            };
-
-            Ok((memory, view))
-        })();
-
-        let (memory, view) = match result {
-            Ok(pair) => pair,
-            Err(e) => {
-                unsafe { handle.destroy_image(image, None) };
-                return Err(e);
-            }
-        };
+        let view =
+            unsafe { handle.create_image_view(&view_info, None) }.context("vkCreateImageView")?;
+        pending.set_view(view);
+        let (image, memory, view) = pending.into_parts();
 
         Ok(Self {
             device: device.clone(),
@@ -395,59 +437,46 @@ impl Image {
             .initial_layout(vk::ImageLayout::UNDEFINED);
 
         let image = unsafe { handle.create_image(&create_info, None) }.context("vkCreateImage")?;
+        let mut pending = ImageGuard::new(device, image);
+        pending.reserve_memory(1);
 
-        let result = (|| -> Result<(vk::DeviceMemory, vk::ImageView)> {
-            let requirements = unsafe { handle.get_image_memory_requirements(image) };
-            let memory_type = device
-                .memory_type_with(requirements.memory_type_bits, |flags| {
-                    flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-                })
-                .ok_or_else(|| anyhow!("no device-local memory type"))?;
+        let requirements = unsafe { handle.get_image_memory_requirements(pending.image()) };
+        let memory_type = device
+            .memory_type_with(requirements.memory_type_bits, |flags| {
+                flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            })
+            .ok_or_else(|| anyhow!("no device-local memory type"))?;
 
-            let allocate = vk::MemoryAllocateInfo::default()
-                .allocation_size(requirements.size)
-                .memory_type_index(memory_type);
-            let memory =
-                unsafe { handle.allocate_memory(&allocate, None) }.context("vkAllocateMemory")?;
+        let allocate = vk::MemoryAllocateInfo::default()
+            .allocation_size(requirements.size)
+            .memory_type_index(memory_type);
+        let memory =
+            unsafe { handle.allocate_memory(&allocate, None) }.context("vkAllocateMemory")?;
+        pending.add_memory(memory);
 
-            if let Err(e) = unsafe { handle.bind_image_memory(image, memory, 0) } {
-                unsafe { handle.free_memory(memory, None) };
-                return Err(anyhow::Error::from(e).context("vkBindImageMemory"));
-            }
+        unsafe { handle.bind_image_memory(pending.image(), memory, 0) }
+            .context("vkBindImageMemory")?;
 
-            let view_info = vk::ImageViewCreateInfo::default()
-                .image(image)
-                .view_type(vk::ImageViewType::TYPE_2D)
-                .format(vk_format)
-                .subresource_range(vk::ImageSubresourceRange {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    base_mip_level: 0,
-                    level_count: 1,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                });
-            let view = match unsafe { handle.create_image_view(&view_info, None) } {
-                Ok(view) => view,
-                Err(e) => {
-                    unsafe { handle.free_memory(memory, None) };
-                    return Err(anyhow::Error::from(e).context("vkCreateImageView"));
-                }
-            };
-            Ok((memory, view))
-        })();
-
-        let (memory, view) = match result {
-            Ok(pair) => pair,
-            Err(e) => {
-                unsafe { handle.destroy_image(image, None) };
-                return Err(e);
-            }
-        };
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(pending.image())
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(vk_format)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+        let view =
+            unsafe { handle.create_image_view(&view_info, None) }.context("vkCreateImageView")?;
+        pending.set_view(view);
+        let (image, memory, view) = pending.into_parts();
 
         Ok(Self {
             device: device.clone(),
             image,
-            memory: vec![memory],
+            memory,
             view,
             // Allocated images are what shm buffers are copied into, and that
             // copy targets ordinary colour.
@@ -784,19 +813,19 @@ fn import_plane(
 }
 
 /// Bind an image whose planes all live in one allocation.
-fn bind_whole(device: &Device, image: vk::Image, buffer: &Dmabuf) -> Result<vk::DeviceMemory> {
+fn bind_whole(pending: &mut ImageGuard<'_>, buffer: &Dmabuf) -> Result<()> {
+    let device = pending.device;
     let handle = device.handle();
+    let image = pending.image;
     let requirements = unsafe { handle.get_image_memory_requirements(image) };
     let fd = buffer
         .handles()
         .next()
         .ok_or_else(|| anyhow!("dmabuf has no planes"))?;
     let memory = import_plane(device, Some(image), fd, requirements)?;
-    if let Err(e) = unsafe { handle.bind_image_memory(image, memory, 0) } {
-        unsafe { handle.free_memory(memory, None) };
-        return Err(anyhow::Error::from(e).context("vkBindImageMemory"));
-    }
-    Ok(memory)
+    pending.add_memory(memory);
+    unsafe { handle.bind_image_memory(image, memory, 0) }.context("vkBindImageMemory")?;
+    Ok(())
 }
 
 /// Bind an image whose planes live in separate allocations.
@@ -807,11 +836,10 @@ fn bind_whole(device: &Device, image: vk::Image, buffer: &Dmabuf) -> Result<vk::
 /// with a DRM modifier the memory planes are what the modifier lays out, and
 /// for a compressed format there are more of them than there are colour planes.
 fn bind_disjoint(
-    device: &Device,
-    image: vk::Image,
+    pending: &mut ImageGuard<'_>,
     buffer: &Dmabuf,
     allocations: &[usize],
-) -> Result<Vec<vk::DeviceMemory>> {
+) -> Result<()> {
     const ASPECTS: [vk::ImageAspectFlags; 4] = [
         vk::ImageAspectFlags::MEMORY_PLANE_0_EXT,
         vk::ImageAspectFlags::MEMORY_PLANE_1_EXT,
@@ -819,20 +847,15 @@ fn bind_disjoint(
         vk::ImageAspectFlags::MEMORY_PLANE_3_EXT,
     ];
 
+    let device = pending.device;
     let handle = device.handle();
+    let image = pending.image;
     let fds: Vec<_> = buffer.handles().collect();
     let count = allocations.len();
     anyhow::ensure!(
         count <= ASPECTS.len(),
         "a dmabuf with {count} planes is more than Vulkan describes"
     );
-
-    let mut memories: Vec<vk::DeviceMemory> = Vec::with_capacity(count);
-    let free_all = |memories: &[vk::DeviceMemory]| {
-        for memory in memories {
-            unsafe { handle.free_memory(*memory, None) };
-        }
-    };
 
     for (plane, aspect) in ASPECTS.iter().enumerate().take(count) {
         let mut plane_info = vk::ImagePlaneMemoryRequirementsInfo::default().plane_aspect(*aspect);
@@ -842,13 +865,8 @@ fn bind_disjoint(
         let mut requirements = vk::MemoryRequirements2::default();
         unsafe { handle.get_image_memory_requirements2(&info, &mut requirements) };
 
-        match import_plane(device, None, fds[plane], requirements.memory_requirements) {
-            Ok(memory) => memories.push(memory),
-            Err(e) => {
-                free_all(&memories);
-                return Err(e);
-            }
-        }
+        let memory = import_plane(device, None, fds[plane], requirements.memory_requirements)?;
+        pending.add_memory(memory);
     }
 
     // Built in two passes because each bind holds a pointer into its own plane
@@ -860,7 +878,7 @@ fn bind_disjoint(
         .collect();
     let binds: Vec<vk::BindImageMemoryInfo> = plane_infos
         .iter_mut()
-        .zip(&memories)
+        .zip(&pending.memory)
         .map(|(plane_info, memory)| {
             vk::BindImageMemoryInfo::default()
                 .image(image)
@@ -870,11 +888,8 @@ fn bind_disjoint(
         })
         .collect();
 
-    if let Err(e) = unsafe { handle.bind_image_memory2(&binds) } {
-        free_all(&memories);
-        return Err(anyhow::Error::from(e).context("vkBindImageMemory2"));
-    }
-    Ok(memories)
+    unsafe { handle.bind_image_memory2(&binds) }.context("vkBindImageMemory2")?;
+    Ok(())
 }
 
 /// The conversion a YUV buffer of this shape needs.

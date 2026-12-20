@@ -18,6 +18,7 @@
 use anyhow::{anyhow, Context as _, Result};
 use ash::vk;
 
+use crate::image::ImageGuard;
 use crate::Device;
 
 /// What one sample of the cube is stored as.
@@ -78,65 +79,49 @@ impl ColorLut {
         // SAFETY: the device outlives every resource made from it, and the
         // create info is a plain description with no pointers of ours.
         let image = unsafe { handle.create_image(&create_info, None) }.context("vkCreateImage")?;
+        let mut pending = ImageGuard::new(device, image);
+        pending.reserve_memory(1);
 
-        let result = (|| -> Result<(vk::DeviceMemory, vk::ImageView)> {
-            let requirements = unsafe { handle.get_image_memory_requirements(image) };
-            let memory_type = device
-                .memory_type_with(requirements.memory_type_bits, |flags| {
-                    flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-                })
-                .ok_or_else(|| anyhow!("no device-local memory type"))?;
-            let allocate = vk::MemoryAllocateInfo::default()
-                .allocation_size(requirements.size)
-                .memory_type_index(memory_type);
-            let memory =
-                unsafe { handle.allocate_memory(&allocate, None) }.context("vkAllocateMemory")?;
-            if let Err(e) = unsafe { handle.bind_image_memory(image, memory, 0) } {
-                unsafe { handle.free_memory(memory, None) };
-                return Err(anyhow::Error::from(e).context("vkBindImageMemory"));
-            }
+        let requirements = unsafe { handle.get_image_memory_requirements(pending.image()) };
+        let memory_type = device
+            .memory_type_with(requirements.memory_type_bits, |flags| {
+                flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            })
+            .ok_or_else(|| anyhow!("no device-local memory type"))?;
+        let allocate = vk::MemoryAllocateInfo::default()
+            .allocation_size(requirements.size)
+            .memory_type_index(memory_type);
+        let memory =
+            unsafe { handle.allocate_memory(&allocate, None) }.context("vkAllocateMemory")?;
+        pending.add_memory(memory);
+        unsafe { handle.bind_image_memory(pending.image(), memory, 0) }
+            .context("vkBindImageMemory")?;
 
-            let view_info = vk::ImageViewCreateInfo::default()
-                .image(image)
-                .view_type(vk::ImageViewType::TYPE_3D)
-                .format(FORMAT)
-                .subresource_range(vk::ImageSubresourceRange {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    base_mip_level: 0,
-                    level_count: 1,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                });
-            let view = match unsafe { handle.create_image_view(&view_info, None) } {
-                Ok(view) => view,
-                Err(e) => {
-                    unsafe { handle.free_memory(memory, None) };
-                    return Err(anyhow::Error::from(e).context("vkCreateImageView"));
-                }
-            };
-            Ok((memory, view))
-        })();
-
-        let (memory, view) = match result {
-            Ok(pair) => pair,
-            Err(e) => {
-                unsafe { handle.destroy_image(image, None) };
-                return Err(e);
-            }
-        };
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(pending.image())
+            .view_type(vk::ImageViewType::TYPE_3D)
+            .format(FORMAT)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+        let view =
+            unsafe { handle.create_image_view(&view_info, None) }.context("vkCreateImageView")?;
+        pending.set_view(view);
+        let (image, memory, view) = pending.into_parts();
 
         let lut = Self {
             device: device.clone(),
             image,
-            memory,
+            memory: memory[0],
             view,
             size,
         };
 
-        if let Err(e) = lut.write(data) {
-            drop(lut);
-            return Err(e);
-        }
+        lut.write(data)?;
         Ok(lut)
     }
 
