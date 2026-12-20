@@ -31,6 +31,13 @@ pub struct Staging {
     wait_on_drop: bool,
 }
 
+/// A staging buffer whose GPU accesses are known to have completed.
+///
+/// This typestate is the synchronization proof required for a safe read. It
+/// exposes neither the Vulkan handle nor CPU writes, so safe code cannot start
+/// further accesses after establishing the invariant.
+pub struct SynchronizedStaging(Staging);
+
 impl Staging {
     pub fn new(device: &Device, size: vk::DeviceSize) -> Result<Self> {
         anyhow::ensure!(size > 0, "a zero-sized staging buffer");
@@ -106,14 +113,29 @@ impl Staging {
         self.buffer
     }
 
-    /// The mapped bytes, for a buffer that was the destination of a copy.
+    /// Consume this buffer and produce the proof required for safe reads.
     ///
-    /// The caller is responsible for having waited on the copy; nothing here
-    /// can tell whether the GPU has finished writing.
-    pub fn read(&self) -> &[u8] {
-        // SAFETY: mapped for the lifetime of this struct, host-coherent so the
-        // GPU's writes are visible without an explicit invalidate, and the
-        // length is the allocation's.
+    /// # Safety
+    ///
+    /// All GPU work that may access this buffer must have completed, and no
+    /// such work may be submitted through a previously obtained raw handle
+    /// while the returned wrapper or any slice borrowed from it is alive. For
+    /// a download, this means successfully waiting on the fence signalled by
+    /// the submission that wrote the buffer.
+    pub unsafe fn into_synchronized_unchecked(self) -> SynchronizedStaging {
+        SynchronizedStaging(self)
+    }
+
+    /// Read the mapped bytes without requiring synchronization proof.
+    ///
+    /// # Safety
+    ///
+    /// All GPU writes to this buffer must have completed and become visible to
+    /// the host, and no GPU write may run concurrently with the returned slice.
+    unsafe fn read_unchecked(&self) -> &[u8] {
+        // SAFETY: the caller guarantees synchronized GPU writes; the memory is
+        // mapped for the lifetime of this struct, host-coherent so no explicit
+        // invalidate is needed, and the length is the allocation's.
         unsafe { std::slice::from_raw_parts(self.mapped as *const u8, self.size as usize) }
     }
 
@@ -200,6 +222,15 @@ impl Staging {
             }
         }
         Ok(())
+    }
+}
+
+impl SynchronizedStaging {
+    /// The mapped bytes, now that all GPU accesses have completed.
+    pub fn read(&self) -> &[u8] {
+        // SAFETY: `into_synchronized_unchecked` establishes this type's
+        // invariant, and the wrapper exposes no way to start further GPU work.
+        unsafe { self.0.read_unchecked() }
     }
 }
 

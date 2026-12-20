@@ -1032,7 +1032,7 @@ impl VulkanRenderer {
 /// Held rather than copied out: the memory is host-visible and already
 /// mapped, so `map_texture` hands back a slice of it directly.
 pub struct VulkanMapping {
-    buffer: crate::staging::Staging,
+    buffer: crate::staging::SynchronizedStaging,
     width: u32,
     height: u32,
     fourcc: Fourcc,
@@ -1274,6 +1274,11 @@ impl VulkanRenderer {
         // The transfer fence already signalled; dropping this mapping does not
         // need a full device_wait_idle() that would stall unrelated frames.
         buffer.set_wait_on_drop(false);
+        // SAFETY: this buffer was the destination of the submission waited on
+        // immediately above. It has not been shared, and the synchronized
+        // wrapper exposes no handle through which later GPU work could be
+        // submitted while its bytes are borrowed.
+        let buffer = unsafe { buffer.into_synchronized_unchecked() };
 
         Ok(VulkanMapping {
             buffer,
